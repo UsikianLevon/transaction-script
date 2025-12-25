@@ -43,6 +43,7 @@ func NewBasketService(basketRepo postgres.BasketRepository, goodsRepo postgres.G
 }
 
 func (s *basketService) CreateBasket(ctx context.Context, buyerId uuid.UUID) (uuid.UUID, error) {
+	// Transaction Script forces the method to handle both the DTO creation and the persistence call.
 	basket := &models.Basket{
 		ID:      uuid.New(),
 		BuyerID: buyerId,
@@ -68,6 +69,8 @@ func (s *basketService) GetBasket(ctx context.Context, basketId uuid.UUID) (*mod
 }
 
 func (s *basketService) ChangeItems(ctx context.Context, basketId uuid.UUID, goodId uuid.UUID, quantity int) error {
+	// This method interleaves repository access, validation, and basket mutation logic, which makes the script hard to read and test.
+	// Any new rule (e.g., max quantity, recalculating totals elsewhere) would have to be shoehorned into this already long procedure.
 	good, err := s.goodsRepo.Get(ctx, goodId)
 	if err != nil {
 		return err
@@ -130,6 +133,8 @@ func (s *basketService) ChangeItems(ctx context.Context, basketId uuid.UUID, goo
 }
 
 func (s *basketService) Checkout(ctx context.Context, basketId uuid.UUID) error {
+	// Checkout mixes discounts, totals, status checks, and event publishing into a single procedural script, which hinders reuse and testing.
+	// Because the basket is just a DTO, this method must replicate every business rule instead of leveraging behavior on the aggregate; the routine becomes brittle and hard to mock.
 	basket, err := s.basketRepo.Get(ctx, basketId)
 	if err != nil {
 		return err
@@ -168,33 +173,4 @@ func (s *basketService) Checkout(ctx context.Context, basketId uuid.UUID) error 
 	}
 
 	return nil
-}
-
-func (s *basketService) findItemByGoodId(basket *models.Basket, goodId uuid.UUID) (*models.Item, int, error) {
-	if basket == nil {
-		return nil, -1, errs.NewValueIsRequiredError("basket")
-	}
-
-	for index, item := range basket.Items {
-		if item != nil && item.GoodID == goodId {
-			return item, index, nil
-		}
-	}
-
-	return nil, -1, nil
-}
-
-func (s *basketService) getTotal(basket *models.Basket) float64 {
-	if basket == nil {
-		return 0
-	}
-
-	var total float64
-	for _, item := range basket.Items {
-		if item != nil {
-			total += item.Price
-		}
-	}
-
-	return total
 }
