@@ -1,0 +1,200 @@
+package application
+
+import (
+	"basket/internal/adapters/out/grpc/discount"
+	"basket/internal/adapters/out/kafka"
+	"basket/internal/adapters/out/postgres/models"
+	postgres "basket/internal/adapters/out/postgres/repos"
+	"basket/internal/pkg/errs"
+	"context"
+	"errors"
+
+	"github.com/google/uuid"
+)
+
+var (
+	BasketHasAlreadyBeenIssuedError = errors.New("basket has already been issued")
+	ItemsSHouldNotBeEmptyError      = errors.New("items should not be empty")
+)
+
+type BasketService interface {
+	CreateBasket(ctx context.Context, buyerId uuid.UUID) (uuid.UUID, error)
+	GetBasket(ctx context.Context, basketId uuid.UUID) (*models.Basket, error)
+	ChangeItems(ctx context.Context, basketId uuid.UUID, goodId uuid.UUID, quantity int) error
+	Checkout(ctx context.Context, basketId uuid.UUID) error
+}
+
+var _ BasketService = &basketService{}
+
+type basketService struct {
+	basketRepo              postgres.BasketRepository
+	goodsRepo               postgres.GoodRepository
+	discountClient          discount.Client
+	basketConfirmedProducer kafka.BasketProducer
+}
+
+func NewBasketService(basketRepo postgres.BasketRepository, goodsRepo postgres.GoodRepository, discountClient discount.Client, basketConfirmedProducer kafka.BasketProducer) (BasketService, error) {
+	return &basketService{
+		basketRepo:              basketRepo,
+		goodsRepo:               goodsRepo,
+		discountClient:          discountClient,
+		basketConfirmedProducer: basketConfirmedProducer,
+	}, nil
+}
+
+func (s *basketService) CreateBasket(ctx context.Context, buyerId uuid.UUID) (uuid.UUID, error) {
+	basket := &models.Basket{
+		ID:      uuid.New(),
+		BuyerID: buyerId,
+		Items:   []*models.Item{},
+		Status:  models.StatusDraft,
+	}
+
+	err := s.basketRepo.Add(ctx, basket)
+	if err != nil {
+		return uuid.Nil, err
+	}
+
+	return basket.ID, nil
+}
+
+func (s *basketService) GetBasket(ctx context.Context, basketId uuid.UUID) (*models.Basket, error) {
+	basket, err := s.basketRepo.Get(ctx, basketId)
+	if err != nil {
+		return nil, err
+	}
+
+	return basket, nil
+}
+
+func (s *basketService) ChangeItems(ctx context.Context, basketId uuid.UUID, goodId uuid.UUID, quantity int) error {
+	good, err := s.goodsRepo.Get(ctx, goodId)
+	if err != nil {
+		return err
+	}
+
+	basket, basketErr := s.basketRepo.Get(ctx, basketId)
+	if basketErr != nil {
+		return basketErr
+	}
+
+	if basket.Status == models.StatusConfirmed {
+		return BasketHasAlreadyBeenIssuedError
+	}
+
+	if good == nil {
+		return errs.NewValueIsRequiredError("good")
+	}
+
+	if quantity < 0 {
+		return errs.NewValueIsInvalidError("quantity")
+	}
+
+	item, _, err := s.findItemByGoodId(basket, good.ID)
+	if err != nil {
+		return err
+	}
+
+	if item != nil {
+		if quantity == 0 {
+			_, index, err := s.findItemByGoodId(basket, good.ID)
+			if err != nil {
+				return err
+			}
+			basket.Items = append(basket.Items[:index], basket.Items[index+1:]...)
+			return nil
+		} else {
+			item.Quantity = quantity
+			item.Price = good.Price * float64(quantity)
+		}
+	} else {
+		item := &models.Item{
+			ID:          uuid.New(),
+			GoodID:      good.GetId(),
+			Title:       good.GetTitle(),
+			Description: good.GetDescription(),
+			Price:       good.GetPrice() * float64(quantity),
+			Quantity:    quantity,
+		}
+		basket.Items = append(basket.Items, item)
+	}
+
+	basket.Total = s.getTotal(basket)
+
+	err = s.basketRepo.Update(ctx, basket)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (s *basketService) Checkout(ctx context.Context, basketId uuid.UUID) error {
+	basket, err := s.basketRepo.Get(ctx, basketId)
+	if err != nil {
+		return err
+	}
+
+	discount, err := s.discountClient.GetDiscount(ctx, basket)
+	if err != nil {
+		return err
+	}
+
+	if basket.Status == models.StatusConfirmed {
+		return BasketHasAlreadyBeenIssuedError
+	}
+
+	if len(basket.Items) == 0 {
+		return ItemsSHouldNotBeEmptyError
+	}
+
+	if discount == nil {
+		return errs.NewValueIsRequiredError("discount")
+	}
+
+	var sum = s.getTotal(basket)
+	basket.Total = sum - sum*discount.Value
+	basket.Status = models.StatusConfirmed
+
+	err = s.basketRepo.Update(ctx, basket)
+	if err != nil {
+		return err
+	}
+
+	event := kafka.NewConfirmedDomainEvent(basket)
+	err = s.basketConfirmedProducer.Publish(event)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (s *basketService) findItemByGoodId(basket *models.Basket, goodId uuid.UUID) (*models.Item, int, error) {
+	if basket == nil {
+		return nil, -1, errs.NewValueIsRequiredError("basket")
+	}
+
+	for index, item := range basket.Items {
+		if item != nil && item.GoodID == goodId {
+			return item, index, nil
+		}
+	}
+
+	return nil, -1, nil
+}
+
+func (s *basketService) getTotal(basket *models.Basket) float64 {
+	if basket == nil {
+		return 0
+	}
+
+	var total float64
+	for _, item := range basket.Items {
+		if item != nil {
+			total += item.Price
+		}
+	}
+
+	return total
+}

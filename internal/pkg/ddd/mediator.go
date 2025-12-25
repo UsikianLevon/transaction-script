@@ -6,20 +6,20 @@ type EventHandler interface {
 	Handle(ctx context.Context, event DomainEvent) error
 }
 
-type Mediatr interface {
+type Mediator interface {
 	Subscribe(handler EventHandler, events ...DomainEvent)
 	Publish(ctx context.Context, event DomainEvent) error
 }
 
-type mediatr struct {
+type mediator struct {
 	handlers map[string][]EventHandler
 }
 
-func NewMediatr() Mediatr {
-	return &mediatr{handlers: make(map[string][]EventHandler)}
+func NewMediator() Mediator {
+	return &mediator{handlers: make(map[string][]EventHandler)}
 }
 
-func (e *mediatr) Subscribe(handler EventHandler, events ...DomainEvent) {
+func (e *mediator) Subscribe(handler EventHandler, events ...DomainEvent) {
 	for _, event := range events {
 		handlers := e.handlers[event.GetName()]
 		handlers = append(handlers, handler)
@@ -27,7 +27,7 @@ func (e *mediatr) Subscribe(handler EventHandler, events ...DomainEvent) {
 	}
 }
 
-func (e *mediatr) Publish(ctx context.Context, event DomainEvent) error {
+func (e *mediator) Publish(ctx context.Context, event DomainEvent) error {
 	for _, handler := range e.handlers[event.GetName()] {
 		err := handler.Handle(ctx, event)
 		if err != nil {
