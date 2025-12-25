@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Build the application from source
-FROM golang:1.23.7 AS build-stage
+FROM golang:1.25.5 AS build-stage
 
 WORKDIR /build
 
